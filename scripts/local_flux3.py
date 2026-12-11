@@ -3,6 +3,8 @@
 Reuses existing weights and the shared worker/GPU lease; no cloud fallback.
 """
 import json
+import struct
+import zlib
 from pathlib import Path
 import re
 import subprocess
@@ -159,7 +161,45 @@ def build_flux3_workflow(inputs, seed, prefix, staged=()):
     return graph
 
 
-def execute_flux3(inputs, output, url):
+def recover_saved_png(output, data_dir, graph):
+    """Recover a complete SaveImage PNG carrying the exact submitted graph."""
+    if not data_dir:
+        return False
+    prefix = f'beatdesign/flux3/{output.parent.name}'
+    if graph['9']['class_type'] != 'SaveImage' or graph['9']['inputs']['filename_prefix'] != prefix:
+        return False
+    root = (Path(data_dir) / 'output').resolve()
+    files = list((root / 'beatdesign/flux3').glob(output.parent.name + '_*.png'))
+    if len(files) != 1 or not files[0].resolve().is_relative_to(root) or files[0].stat().st_size > 64 * 1024 * 1024:
+        return False
+    data = files[0].read_bytes()
+    if data[:8] != b'\x89PNG\r\n\x1a\n':
+        return False
+    pos = 8
+    prompts = []
+    while pos + 12 <= len(data):
+        length, kind = struct.unpack_from('>I4s', data, pos)
+        end = pos + 8 + length
+        if end + 4 > len(data) or zlib.crc32(data[pos + 4:end]) != struct.unpack_from('>I', data, end)[0]:
+            return False
+        payload = data[pos + 8:end]
+        if kind == b'tEXt' and payload.startswith(b'prompt\0'):
+            try:
+                prompts.append(json.loads(payload[7:]))
+            except (ValueError, UnicodeDecodeError):
+                return False
+        pos = end + 4
+        if kind == b'IEND':
+            if length or pos != len(data) or prompts != [graph]:
+                return False
+            tmp = output.with_suffix('.recovered.tmp')
+            tmp.write_bytes(data)
+            tmp.replace(output)
+            return True
+    return False
+
+
+def execute_flux3(inputs, output, url, data_dir=None):
     import requests
     from lib.local_runtime import probe_media, write_json
     from tools._comfyui.client import ComfyUIClient
@@ -180,9 +220,12 @@ def execute_flux3(inputs, output, url):
         if not state or data['inputFingerprint'] != fingerprint or data['sha256'] != sha256(output):
             raise ValueError('Recovered FLUX output does not match its provenance')
         return ToolResult(success=True, data=data)
+    recovered = False
     if state:
         prompt_id = recover_submission(client, state)
         graph = json.loads(output.with_suffix('.workflow.json').read_text(encoding='utf8'))
+        if state.get('prompt_id') and not output.exists():
+            recovered = recover_saved_png(output, data_dir, graph)
     else:
         if output.exists():
             raise ValueError('Refusing to overwrite an untracked FLUX output')
@@ -217,5 +260,7 @@ def execute_flux3(inputs, output, url):
             'promptInstructionsSha256': spec['promptInstructionsSha256'],
             'references': state['spec']['references'],
             'mode': 'image-edit' if spec['references'] else 'text-to-image'}
+    if recovered:
+        data['recoverySource'] = 'verified-saveimage-png'
     write_json(output.with_suffix('.provenance.json'), data)
     return ToolResult(success=True, data=data)

@@ -133,7 +133,7 @@ def _run(resources):
                                 job['inference_started'] = True
                                 write_json(path, job)
                                 if lease == 'flux3':
-                                    result = execute_flux3(job['input'], output, flux_url)
+                                    result = execute_flux3(job['input'], output, flux_url, flux_config.get('dataDir'))
                                 elif model == 'local-h3-ref2va':
                                     result = execute_ref2va(job['input'], output)
                                 elif lease == 'h3':
